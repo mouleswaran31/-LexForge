@@ -10,6 +10,15 @@ export const apiClient = axios.create({
   },
 });
 
+function assertJsonPayload(payload) {
+  if (typeof payload === 'string' || !payload || typeof payload !== 'object') {
+    throw new Error(
+      'Backend API is not connected to this frontend deployment. Run the FastAPI backend locally or set VITE_API_BASE_URL.',
+    );
+  }
+  return payload;
+}
+
 export function extractApiError(error) {
   if (error?.response?.data?.error?.message) {
     return error.response.data.error.message;
@@ -24,67 +33,72 @@ export function extractApiError(error) {
 
 export async function fetchHealth() {
   const { data } = await apiClient.get('/health');
-  return data;
+  return assertJsonPayload(data);
 }
 
 export async function fetchDocuments() {
   const { data } = await apiClient.get('/api/documents');
-  return data.data || [];
+  const parsed = assertJsonPayload(data);
+  return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
 export async function seedDemoCorpus() {
   const { data } = await apiClient.post('/api/documents/demo-seed');
-  return data.data;
+  return assertJsonPayload(data).data;
 }
 
 export async function uploadDocument(formData) {
   const { data } = await apiClient.post('/api/documents/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
   });
-  return data.data;
+  return assertJsonPayload(data).data;
 }
 
 export async function runAnalysis(payload) {
   const { data } = await apiClient.post('/api/analysis/run', payload);
-  return data.data;
+  return assertJsonPayload(data).data;
 }
 
 export async function fetchAnalysisJob(jobId) {
   const { data } = await apiClient.get(`/api/analysis/${encodeURIComponent(jobId)}`);
-  return data.data;
+  return assertJsonPayload(data).data;
 }
 
 export async function fetchObligations(params = {}) {
   const { data } = await apiClient.get('/api/obligations', { params });
-  return data.data || [];
+  const parsed = assertJsonPayload(data);
+  return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
 export async function fetchConflicts(params = {}) {
   const { data } = await apiClient.get('/api/conflicts', { params });
-  return data.data || [];
+  const parsed = assertJsonPayload(data);
+  return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
 export async function injectAmendment(payload) {
   const { data } = await apiClient.post('/api/amendments/inject', payload);
-  return data.data;
+  return assertJsonPayload(data).data;
 }
 
 export async function fetchAmendmentsHistory() {
   const { data } = await apiClient.get('/api/amendments/history');
-  return data.data || [];
+  const parsed = assertJsonPayload(data);
+  return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
 export async function fetchReports() {
   const { data } = await apiClient.get('/api/reports');
-  return data.data || [];
+  const parsed = assertJsonPayload(data);
+  return Array.isArray(parsed.data) ? parsed.data : [];
 }
 
 export async function fetchReportById(reportId) {
   const { data } = await apiClient.get(`/api/reports/${encodeURIComponent(reportId)}`);
-  return data.data;
+  return assertJsonPayload(data).data;
 }
 
 export async function fetchAgentsStatus() {
   const { data } = await apiClient.get('/api/agents/status');
-  return data.data;
+  return assertJsonPayload(data).data;
 }

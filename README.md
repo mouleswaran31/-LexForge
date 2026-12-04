@@ -50,7 +50,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 # 2. Install backend & test dependencies
-pip install -r requirements-dev.txt
+pip install -r backend/requirements-dev.txt
 
 # 3. Install frontend dependencies
 npm install --prefix frontend
@@ -76,24 +76,10 @@ npm run dev --prefix frontend
 
 ---
 
-## 4. Vercel Deployment & Serverless Constraints
+## 4. Vercel Deployment (Pure Vite Frontend)
 
-[`vercel.json`](vercel.json) configures Vercel to build `frontend/dist` and route `/api/(.*)` and `/health` to [`api/index.py`](api/index.py).
+[`vercel.json`](vercel.json) configures Vercel with `"framework": "vite"` to build and deploy `frontend/dist` directly (with `api/` removed so Vercel does not run Python serverless builds or emit FastAPI preset conflicts).
 
-### Important Vercel Python Runtime Limits
-1. **Ephemeral SQLite on Vercel (`/tmp/lexguard.db`)**:
-   - Without an external managed database, Vercel Serverless Functions write SQLite to `/tmp/lexguard.db`. Data persists only while a serverless container remains warm — cold starts or multi-instance scaling reset `/tmp`.
-   - For durable production storage, deploy the Python backend (`uvicorn backend.main:app`) on any persistent host/VM with a persistent disk pointing `LEXGUARD_DB_PATH` to mounted storage.
-2. **Uncompressed Dependency Size Limit (250 MB)**:
-   - [`requirements.txt`](requirements.txt) pins `pymupdf>=1.25.0,<1.26.0` (avoiding `pymupdf-layout`/`onnxruntime` bloat) and removes `supabase` packages so Python dependencies remain lightweight for Vercel.
-3. **Serverless Timeout (`maxDuration: 60`)**:
-   - Multi-stage Gemini reasoning over large PDF corpora may approach Vercel's execution timeout. Keep uploaded statutory excerpts focused on Vercel, or run the local/VM FastAPI + worker setup for large batch evaluations.
-
-### Deploy to Vercel
-1. Push to GitHub (`https://github.com/mouleswaran31/-LexForge.git`).
-2. Import the repository in **Vercel** (leave Root Directory empty `.`).
-3. Set server-side Environment Variables in Vercel:
-   - `GOOGLE_API_KEY`
-   - `GEMINI_MODEL=gemini-3.5-flash-lite`
-   - `VITE_API_BASE_URL=` *(empty so the SPA calls same-origin `/api/*`)*
-4. Deploy and verify `GET https://<your-app>.vercel.app/health` (`supabaseUsed: false`, `databaseMode: "sqlite_ephemeral_tmp"`).
+### Connecting the Python Backend
+- For local full-stack use, run `uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload` alongside `npm run dev`.
+- To connect a deployed Vercel frontend to a hosted FastAPI backend (`backend/main.py`), set `VITE_API_BASE_URL` in **Vercel → Settings → Environment Variables** and add your Vercel origin to `CORS_ORIGINS` on the backend.

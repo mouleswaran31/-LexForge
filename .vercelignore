@@ -11,4 +11,6 @@ data
 *.db
 *.db-wal
 *.db-shm
+backend
 tests
+pyproject.toml

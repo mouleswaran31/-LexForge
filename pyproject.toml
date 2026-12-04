@@ -33,7 +33,7 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
 
 [tool.coverage.run]
-source = ["backend", "api"]
+source = ["backend"]
 omit = ["tests/*", ".venv/*", "frontend/*"]
 
 [tool.coverage.report]
