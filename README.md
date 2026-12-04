@@ -50,7 +50,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 # 2. Install backend & test dependencies
-pip install -r requirements.txt pytest pytest-asyncio pytest-cov
+pip install -r requirements-dev.txt
 
 # 3. Install frontend dependencies
 npm install --prefix frontend

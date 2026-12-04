@@ -118,7 +118,7 @@ export function NewAnalysisPage({ documents, onAnalysisCompleted, onNavigate }) 
                 onChange={(e) => setAsyncMode(e.target.checked)}
                 className="accent-amber-400"
               />
-              <span>Queue for external worker (`async_mode=true` for local SQLite worker)</span>
+              <span>Queue background job (`async_mode=true`, local worker only — keep unchecked on Vercel single deployment)</span>
             </label>
           </div>
         </div>

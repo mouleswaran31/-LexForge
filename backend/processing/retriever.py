@@ -1,7 +1,7 @@
+from collections import Counter
+import math
 import re
 from typing import Any
-
-from rank_bm25 import BM25Okapi
 
 from backend.db.repository import LexGuardRepository
 from backend.schemas.models import LegalChunk
@@ -11,6 +11,45 @@ TOKEN_RE = re.compile(r"[a-zA-Z0-9_\.\(\)§]+")
 
 def tokenize(text: str) -> list[str]:
     return [tok.lower() for tok in TOKEN_RE.findall(text)]
+
+
+class PurePythonBM25:
+    """Dependency-free Okapi BM25 scorer (avoids numpy bloat in serverless deployments)."""
+
+    def __init__(self, corpus: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
+        self.corpus_size = len(corpus)
+        self.k1 = k1
+        self.b = b
+        self.doc_freqs: list[Counter[str]] = []
+        self.doc_lens: list[int] = []
+        df: Counter[str] = Counter()
+
+        for doc in corpus:
+            counts = Counter(doc)
+            self.doc_freqs.append(counts)
+            self.doc_lens.append(len(doc))
+            for term in counts:
+                df[term] += 1
+
+        self.avgdl = sum(self.doc_lens) / self.corpus_size if self.corpus_size else 1.0
+        self.idf: dict[str, float] = {}
+        for term, freq in df.items():
+            self.idf[term] = math.log((self.corpus_size - freq + 0.5) / (freq + 0.5) + 1.0)
+
+    def get_scores(self, query_tokens: list[str]) -> list[float]:
+        scores: list[float] = []
+        for idx, counts in enumerate(self.doc_freqs):
+            doc_len = self.doc_lens[idx]
+            score = 0.0
+            for term in query_tokens:
+                tf = counts.get(term, 0)
+                if tf == 0:
+                    continue
+                idf = self.idf.get(term, 0.0)
+                denom = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / (self.avgdl or 1.0)))
+                score += idf * ((tf * (self.k1 + 1.0)) / denom)
+            scores.append(score)
+        return scores
 
 
 class HybridLegalRetriever:
@@ -32,7 +71,7 @@ class HybridLegalRetriever:
             return [], "empty_corpus"
 
         tokenized_docs = [tokenize(f"{c.section_number} {c.section_title} {c.content}") for c in chunks]
-        bm25 = BM25Okapi(tokenized_docs)
+        bm25 = PurePythonBM25(tokenized_docs)
         bm25_scores = bm25.get_scores(tokenize(query))
 
         ranked_bm25 = sorted(
