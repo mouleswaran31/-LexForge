@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lexguard-ai"
 version = "0.1.0"
-description = "LexGuard AI: Multi-Agent Legal Regulatory Conflict & Compliance Engineering System (Custom Python Orchestrator, no ADK, no Cloud Run)"
+description = "LexGuard AI: Multi-Agent Legal Regulatory Conflict & Compliance Engineering System (Custom Python Orchestrator + SQLite, no ADK, no Cloud Run, no Supabase)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -15,7 +15,6 @@ dependencies = [
     "google-genai>=1.0.0",
     "pymupdf>=1.25.0,<1.26.0",
     "rank-bm25>=0.2.2",
-    "supabase>=2.10.0",
     "python-multipart>=0.0.18",
     "uvicorn[standard]>=0.32.0",
     "httpx>=0.28.0",

@@ -1,6 +1,10 @@
+from backend.config import Settings
 from backend.data.demo_corpus import build_pdf_bytes_from_pages
+from backend.db.repository import SQLiteLexGuardRepository
+from backend.orchestrator import LexGuardOrchestrator
 from backend.processing.pdf_extractor import extract_document_chunks
 from backend.processing.retriever import HybridLegalRetriever
+from tests.conftest import MockLexGeminiClient
 
 
 def test_pymupdf_extracts_sections_and_page_numbers() -> None:
@@ -31,5 +35,28 @@ def test_hybrid_retriever_ranks_relevant_statutory_sections(orchestrator_with_de
     )
     chunks, method = retriever.retrieve("72 hours permanent erase personal identifiers", top_k=5)
     assert len(chunks) >= 1
-    assert "hybrid_bm25" in method
+    assert "hybrid_bm25_sqlite_vector_rrf" == method
     assert any("Section 12(a)" in c.section_number for c in chunks)
+
+
+def test_sqlite_repository_persists_documents_embeddings_and_reports(tmp_path) -> None:
+    db_file = str(tmp_path / "lexguard_test.db")
+    repo1 = SQLiteLexGuardRepository(db_file)
+    assert repo1.mode_name() == "sqlite_local"
+
+    settings = Settings(google_api_key="mock-key", lexguard_db_path=db_file)
+    orch = LexGuardOrchestrator(
+        settings=settings,
+        repository=repo1,
+        llm_client=MockLexGeminiClient(repo1),
+    )
+    docs = orch.load_fictional_demo_corpus()
+    assert len(docs) == 3
+
+    # Reopen SQLite database from disk to verify persistence without Supabase
+    repo2 = SQLiteLexGuardRepository(db_file)
+    persisted_docs = repo2.list_documents()
+    assert len(persisted_docs) == 3
+    hits = repo2.search_chunks_vector(MockLexGeminiClient(repo2).embed_text("erase"), top_k=3)
+    assert len(hits) == 3
+

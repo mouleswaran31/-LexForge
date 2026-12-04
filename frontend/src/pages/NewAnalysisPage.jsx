@@ -118,7 +118,7 @@ export function NewAnalysisPage({ documents, onAnalysisCompleted, onNavigate }) 
                 onChange={(e) => setAsyncMode(e.target.checked)}
                 className="accent-amber-400"
               />
-              <span>Queue for external worker (`async_mode=true` for Supabase worker)</span>
+              <span>Queue for external worker (`async_mode=true` for local SQLite worker)</span>
             </label>
           </div>
         </div>

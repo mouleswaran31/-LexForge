@@ -1,5 +1,10 @@
 from datetime import datetime, timezone
-from typing import Any, Protocol
+import json
+import math
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Protocol
 import uuid
 
 from backend.config import Settings
@@ -21,15 +26,26 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
 class LexGuardRepository(Protocol):
-    """Storage abstraction supporting Supabase PostgreSQL+pgvector and local/test stores."""
+    """Storage abstraction supporting persistent SQLite+Vector and in-memory stores."""
 
     def mode_name(self) -> str: ...
     def save_document(self, doc: LegalDocument) -> LegalDocument: ...
     def list_documents(self) -> list[DocumentSummary]: ...
     def get_document(self, document_id: str) -> LegalDocument | None: ...
     def list_chunks(self, document_ids: list[str] | None = None) -> list[LegalChunk]: ...
-    def search_chunks_pgvector(
+    def search_chunks_vector(
         self, query_embedding: list[float], top_k: int, document_ids: list[str] | None = None
     ) -> list[LegalChunk]: ...
     def create_job(self, job: AnalysisJob) -> AnalysisJob: ...
@@ -65,7 +81,7 @@ class LexGuardRepository(Protocol):
 
 
 class InMemoryLexGuardRepository:
-    """Thread/process-local deterministic store for unit/integration tests and unconfigured mode."""
+    """In-memory deterministic repository for fast isolated unit tests."""
 
     def __init__(self) -> None:
         self.documents: dict[str, LegalDocument] = {}
@@ -87,24 +103,22 @@ class InMemoryLexGuardRepository:
         return doc
 
     def list_documents(self) -> list[DocumentSummary]:
-        summaries: list[DocumentSummary] = []
-        for doc in sorted(self.documents.values(), key=lambda d: d.created_at, reverse=True):
-            summaries.append(
-                DocumentSummary(
-                    id=doc.id,
-                    title=doc.title,
-                    regulation_code=doc.regulation_code,
-                    jurisdiction=doc.jurisdiction,
-                    version=doc.version,
-                    is_simulated=doc.is_simulated,
-                    is_fictional_demo=doc.is_fictional_demo,
-                    source_filename=doc.source_filename,
-                    page_count=doc.page_count,
-                    chunk_count=len(self.chunks_by_doc.get(doc.id, [])),
-                    created_at=doc.created_at,
-                )
+        return [
+            DocumentSummary(
+                id=doc.id,
+                title=doc.title,
+                regulation_code=doc.regulation_code,
+                jurisdiction=doc.jurisdiction,
+                version=doc.version,
+                is_simulated=doc.is_simulated,
+                is_fictional_demo=doc.is_fictional_demo,
+                source_filename=doc.source_filename,
+                page_count=doc.page_count,
+                chunk_count=len(self.chunks_by_doc.get(doc.id, [])),
+                created_at=doc.created_at,
             )
-        return summaries
+            for doc in sorted(self.documents.values(), key=lambda d: d.created_at, reverse=True)
+        ]
 
     def get_document(self, document_id: str) -> LegalDocument | None:
         doc = self.documents.get(document_id)
@@ -123,11 +137,18 @@ class InMemoryLexGuardRepository:
             out.extend(chunk_list)
         return out
 
-    def search_chunks_pgvector(
+    def search_chunks_vector(
         self, query_embedding: list[float], top_k: int, document_ids: list[str] | None = None
     ) -> list[LegalChunk]:
-        del query_embedding, top_k, document_ids
-        return []
+        candidates = [c for c in self.list_chunks(document_ids) if c.embedding]
+        if not candidates or not query_embedding:
+            return []
+        scored = [
+            c.model_copy(update={"retrieval_score": _cosine_similarity(query_embedding, c.embedding or [])})
+            for c in candidates
+        ]
+        scored.sort(key=lambda item: item.retrieval_score, reverse=True)
+        return scored[:top_k]
 
     def create_job(self, job: AnalysisJob) -> AnalysisJob:
         self.jobs[job.id] = job
@@ -243,246 +264,396 @@ class InMemoryLexGuardRepository:
         return list(self.agent_logs)
 
 
-class SupabaseLexGuardRepository:
-    """Supabase PostgreSQL + pgvector persistent repository."""
+class SQLiteLexGuardRepository:
+    """Zero-external-dependency SQLite repository storing corpora, embeddings, jobs, and reports."""
 
-    def __init__(self, settings: Settings) -> None:
-        from supabase import create_client
-
-        key = settings.supabase_service_role_key.strip() or settings.supabase_anon_key.strip()
-        self.client = create_client(settings.supabase_url.strip(), key)
+    def __init__(self, db_path: str = "data/lexguard.db") -> None:
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
 
     def mode_name(self) -> str:
-        return "supabase_pgvector"
+        if self.db_path == ":memory:":
+            return "sqlite_memory"
+        if self.db_path.startswith("/tmp"):
+            return "sqlite_ephemeral_tmp"
+        return "sqlite_local"
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS legal_documents (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    regulation_code TEXT NOT NULL,
+                    jurisdiction TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    is_simulated INTEGER NOT NULL DEFAULT 0,
+                    is_fictional_demo INTEGER NOT NULL DEFAULT 0,
+                    source_filename TEXT NOT NULL,
+                    page_count INTEGER NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS legal_chunks (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES legal_documents(id) ON DELETE CASCADE,
+                    chunk_index INTEGER NOT NULL,
+                    section_number TEXT NOT NULL,
+                    section_title TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    char_start INTEGER NOT NULL,
+                    char_end INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    embedding_json TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_sqlite_chunks_doc ON legal_chunks(document_id);
+
+                CREATE TABLE IF NOT EXISTS analysis_jobs (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    current_stage TEXT NOT NULL,
+                    progress_pct INTEGER NOT NULL,
+                    system_name TEXT NOT NULL,
+                    scope_json TEXT NOT NULL,
+                    agent_logs_json TEXT NOT NULL,
+                    report_id TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS obligations (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES analysis_jobs(id) ON DELETE CASCADE,
+                    document_id TEXT NOT NULL,
+                    regulation_name TEXT NOT NULL,
+                    section_number TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    exact_quotation TEXT NOT NULL,
+                    obligation_type TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    mandatory_right_category TEXT NOT NULL,
+                    verification_status TEXT NOT NULL,
+                    verification_reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS conflicts (
+                    id TEXT PRIMARY KEY,
+                    conflict_code TEXT NOT NULL,
+                    job_id TEXT NOT NULL REFERENCES analysis_jobs(id) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    classification TEXT NOT NULL,
+                    evidence_verification_status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS architecture_blueprints (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES analysis_jobs(id) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS compliance_reports (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES analysis_jobs(id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS amendments (
+                    id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_execution_logs (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            self._conn.commit()
 
     def save_document(self, doc: LegalDocument) -> LegalDocument:
-        doc_row = {
-            "id": doc.id,
-            "title": doc.title,
-            "regulation_code": doc.regulation_code,
-            "jurisdiction": doc.jurisdiction,
-            "version": doc.version,
-            "is_simulated": doc.is_simulated,
-            "is_fictional_demo": doc.is_fictional_demo,
-            "source_filename": doc.source_filename,
-            "page_count": doc.page_count,
-            "raw_text": doc.raw_text,
-            "metadata": doc.metadata,
-            "created_at": doc.created_at,
-        }
-        self.client.table("legal_documents").upsert(doc_row).execute()
-
-        if doc.chunks:
-            chunk_rows = [
-                {
-                    "id": c.id,
-                    "document_id": doc.id,
-                    "chunk_index": c.chunk_index,
-                    "section_number": c.section_number,
-                    "section_title": c.section_title,
-                    "page_number": c.page_number,
-                    "char_start": c.char_start,
-                    "char_end": c.char_end,
-                    "content": c.content,
-                    "embedding": c.embedding,
-                }
-                for c in doc.chunks
-            ]
-            self.client.table("legal_chunks").upsert(chunk_rows).execute()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO legal_documents (
+                    id, title, regulation_code, jurisdiction, version, is_simulated,
+                    is_fictional_demo, source_filename, page_count, raw_text, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc.id,
+                    doc.title,
+                    doc.regulation_code,
+                    doc.jurisdiction,
+                    doc.version,
+                    1 if doc.is_simulated else 0,
+                    1 if doc.is_fictional_demo else 0,
+                    doc.source_filename,
+                    doc.page_count,
+                    doc.raw_text,
+                    json.dumps(doc.metadata),
+                    doc.created_at,
+                ),
+            )
+            self._conn.execute("DELETE FROM legal_chunks WHERE document_id = ?", (doc.id,))
+            for c in doc.chunks:
+                self._conn.execute(
+                    """
+                    INSERT INTO legal_chunks (
+                        id, document_id, chunk_index, section_number, section_title,
+                        page_number, char_start, char_end, content, embedding_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        c.id,
+                        doc.id,
+                        c.chunk_index,
+                        c.section_number,
+                        c.section_title,
+                        c.page_number,
+                        c.char_start,
+                        c.char_end,
+                        c.content,
+                        json.dumps(c.embedding) if c.embedding else None,
+                    ),
+                )
+            self._conn.commit()
         return doc
 
     def list_documents(self) -> list[DocumentSummary]:
-        docs = (
-            self.client.table("legal_documents")
-            .select("id,title,regulation_code,jurisdiction,version,is_simulated,is_fictional_demo,source_filename,page_count,created_at")
-            .order("created_at", desc=True)
-            .execute()
-            .data
-            or []
-        )
-        chunks = self.client.table("legal_chunks").select("document_id").execute().data or []
-        counts: dict[str, int] = {}
-        for c in chunks:
-            did = str(c.get("document_id", ""))
-            counts[did] = counts.get(did, 0) + 1
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT d.*, COUNT(c.id) AS chunk_count
+                FROM legal_documents d
+                LEFT JOIN legal_chunks c ON c.document_id = d.id
+                GROUP BY d.id
+                ORDER BY d.created_at DESC
+                """
+            ).fetchall()
         return [
             DocumentSummary(
-                id=str(d["id"]),
-                title=str(d["title"]),
-                regulation_code=str(d["regulation_code"]),
-                jurisdiction=str(d.get("jurisdiction", "General")),
-                version=int(d.get("version", 1)),
-                is_simulated=bool(d.get("is_simulated", False)),
-                is_fictional_demo=bool(d.get("is_fictional_demo", False)),
-                source_filename=str(d["source_filename"]),
-                page_count=int(d.get("page_count", 1)),
-                chunk_count=counts.get(str(d["id"]), 0),
-                created_at=str(d["created_at"]),
+                id=str(r["id"]),
+                title=str(r["title"]),
+                regulation_code=str(r["regulation_code"]),
+                jurisdiction=str(r["jurisdiction"]),
+                version=int(r["version"]),
+                is_simulated=bool(r["is_simulated"]),
+                is_fictional_demo=bool(r["is_fictional_demo"]),
+                source_filename=str(r["source_filename"]),
+                page_count=int(r["page_count"]),
+                chunk_count=int(r["chunk_count"]),
+                created_at=str(r["created_at"]),
             )
-            for d in docs
+            for r in rows
         ]
 
     def get_document(self, document_id: str) -> LegalDocument | None:
-        rows = (
-            self.client.table("legal_documents")
-            .select("*")
-            .eq("id", document_id)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not rows:
-            return None
-        row = rows[0]
-        chunks = self.list_chunks([document_id])
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM legal_documents WHERE id = ? LIMIT 1", (document_id,)
+            ).fetchone()
+            if not r:
+                return None
+            chunks = self.list_chunks([document_id])
         return LegalDocument(
-            id=str(row["id"]),
-            title=str(row["title"]),
-            regulation_code=str(row["regulation_code"]),
-            jurisdiction=str(row.get("jurisdiction", "General")),
-            version=int(row.get("version", 1)),
-            is_simulated=bool(row.get("is_simulated", False)),
-            is_fictional_demo=bool(row.get("is_fictional_demo", False)),
-            source_filename=str(row["source_filename"]),
-            page_count=int(row.get("page_count", 1)),
-            raw_text=str(row.get("raw_text", "")),
-            metadata=dict(row.get("metadata") or {}),
-            created_at=str(row["created_at"]),
+            id=str(r["id"]),
+            title=str(r["title"]),
+            regulation_code=str(r["regulation_code"]),
+            jurisdiction=str(r["jurisdiction"]),
+            version=int(r["version"]),
+            is_simulated=bool(r["is_simulated"]),
+            is_fictional_demo=bool(r["is_fictional_demo"]),
+            source_filename=str(r["source_filename"]),
+            page_count=int(r["page_count"]),
+            raw_text=str(r["raw_text"]),
+            metadata=json.loads(r["metadata_json"]),
+            created_at=str(r["created_at"]),
             chunks=chunks,
         )
 
-    def list_chunks(self, document_ids: list[str] | None = None) -> list[LegalChunk]:
-        query = self.client.table("legal_chunks").select(
-            "id,document_id,chunk_index,section_number,section_title,page_number,char_start,char_end,content"
+    def _row_to_chunk(self, r: sqlite3.Row) -> LegalChunk:
+        emb_raw = r["embedding_json"]
+        return LegalChunk(
+            id=str(r["id"]),
+            document_id=str(r["document_id"]),
+            chunk_index=int(r["chunk_index"]),
+            section_number=str(r["section_number"]),
+            section_title=str(r["section_title"]),
+            page_number=int(r["page_number"]),
+            char_start=int(r["char_start"]),
+            char_end=int(r["char_end"]),
+            content=str(r["content"]),
+            embedding=json.loads(emb_raw) if emb_raw else None,
         )
-        if document_ids:
-            query = query.in_("document_id", document_ids)
-        rows = query.order("chunk_index").execute().data or []
-        return [LegalChunk.model_validate(r) for r in rows]
 
-    def search_chunks_pgvector(
+    def list_chunks(self, document_ids: list[str] | None = None) -> list[LegalChunk]:
+        with self._lock:
+            if document_ids:
+                placeholders = ",".join("?" for _ in document_ids)
+                rows = self._conn.execute(
+                    f"SELECT * FROM legal_chunks WHERE document_id IN ({placeholders}) ORDER BY chunk_index ASC",
+                    tuple(document_ids),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM legal_chunks ORDER BY document_id, chunk_index ASC"
+                ).fetchall()
+        return [self._row_to_chunk(r) for r in rows]
+
+    def search_chunks_vector(
         self, query_embedding: list[float], top_k: int, document_ids: list[str] | None = None
     ) -> list[LegalChunk]:
-        params: dict[str, Any] = {
-            "query_embedding": query_embedding,
-            "match_count": top_k,
-            "filter_document_ids": document_ids if document_ids else None,
-        }
-        rows = self.client.rpc("match_legal_chunks", params).execute().data or []
-        results: list[LegalChunk] = []
-        for r in rows:
-            chunk = LegalChunk(
-                id=str(r["id"]),
-                document_id=str(r["document_id"]),
-                chunk_index=int(r["chunk_index"]),
-                section_number=str(r["section_number"]),
-                section_title=str(r.get("section_title", "")),
-                page_number=int(r["page_number"]),
-                char_start=int(r.get("char_start", 0)),
-                char_end=int(r.get("char_end", 0)),
-                content=str(r["content"]),
-                retrieval_score=float(r.get("similarity", 0.0)),
-            )
-            results.append(chunk)
-        return results
+        if not query_embedding:
+            return []
+        candidates = [c for c in self.list_chunks(document_ids) if c.embedding]
+        scored = [
+            c.model_copy(update={"retrieval_score": _cosine_similarity(query_embedding, c.embedding or [])})
+            for c in candidates
+        ]
+        scored.sort(key=lambda item: item.retrieval_score, reverse=True)
+        return scored[:top_k]
 
     def create_job(self, job: AnalysisJob) -> AnalysisJob:
-        row = {
-            "id": job.id,
-            "status": job.status,
-            "current_stage": job.current_stage,
-            "progress_pct": job.progress_pct,
-            "system_name": job.system_name,
-            "scope_json": job.scope,
-            "agent_logs_json": [l.model_dump() for l in job.agent_logs],
-            "report_id": job.report_id,
-            "error_message": job.error_message,
-            "created_at": job.created_at,
-            "updated_at": job.updated_at,
-            "completed_at": job.completed_at,
-        }
-        self.client.table("analysis_jobs").insert(row).execute()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO analysis_jobs (
+                    id, status, current_stage, progress_pct, system_name, scope_json,
+                    agent_logs_json, report_id, error_message, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.id,
+                    job.status,
+                    job.current_stage,
+                    job.progress_pct,
+                    job.system_name,
+                    json.dumps(job.scope),
+                    json.dumps([l.model_dump() for l in job.agent_logs]),
+                    job.report_id,
+                    job.error_message,
+                    job.created_at,
+                    job.updated_at,
+                    job.completed_at,
+                ),
+            )
+            self._conn.commit()
         return job
 
     def update_job(self, job: AnalysisJob) -> AnalysisJob:
-        row = {
-            "status": job.status,
-            "current_stage": job.current_stage,
-            "progress_pct": job.progress_pct,
-            "agent_logs_json": [l.model_dump() for l in job.agent_logs],
-            "report_id": job.report_id,
-            "error_message": job.error_message,
-            "updated_at": job.updated_at,
-            "completed_at": job.completed_at,
-        }
-        self.client.table("analysis_jobs").update(row).eq("id", job.id).execute()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = ?, current_stage = ?, progress_pct = ?, agent_logs_json = ?,
+                    report_id = ?, error_message = ?, updated_at = ?, completed_at = ?
+                WHERE id = ?
+                """,
+                (
+                    job.status,
+                    job.current_stage,
+                    job.progress_pct,
+                    json.dumps([l.model_dump() for l in job.agent_logs]),
+                    job.report_id,
+                    job.error_message,
+                    job.updated_at,
+                    job.completed_at,
+                    job.id,
+                ),
+            )
+            self._conn.commit()
         return job
 
-    def _row_to_job(self, r: dict[str, Any]) -> AnalysisJob:
+    def _row_to_job(self, r: sqlite3.Row) -> AnalysisJob:
         return AnalysisJob(
             id=str(r["id"]),
             status=r["status"],
-            current_stage=str(r.get("current_stage", "queued")),
-            progress_pct=int(r.get("progress_pct", 0)),
-            system_name=str(r.get("system_name", "")),
-            scope=dict(r.get("scope_json") or {}),
-            agent_logs=[AgentExecutionLog.model_validate(item) for item in (r.get("agent_logs_json") or [])],
-            report_id=str(r["report_id"]) if r.get("report_id") else None,
-            error_message=r.get("error_message"),
+            current_stage=str(r["current_stage"]),
+            progress_pct=int(r["progress_pct"]),
+            system_name=str(r["system_name"]),
+            scope=json.loads(r["scope_json"]),
+            agent_logs=[AgentExecutionLog.model_validate(x) for x in json.loads(r["agent_logs_json"])],
+            report_id=str(r["report_id"]) if r["report_id"] else None,
+            error_message=r["error_message"],
             created_at=str(r["created_at"]),
             updated_at=str(r["updated_at"]),
-            completed_at=str(r["completed_at"]) if r.get("completed_at") else None,
+            completed_at=str(r["completed_at"]) if r["completed_at"] else None,
         )
 
     def get_job(self, job_id: str) -> AnalysisJob | None:
-        rows = self.client.table("analysis_jobs").select("*").eq("id", job_id).limit(1).execute().data or []
-        return self._row_to_job(rows[0]) if rows else None
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM analysis_jobs WHERE id = ? LIMIT 1", (job_id,)).fetchone()
+        return self._row_to_job(r) if r else None
 
     def list_jobs(self) -> list[AnalysisJob]:
-        rows = self.client.table("analysis_jobs").select("*").order("created_at", desc=True).execute().data or []
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM analysis_jobs ORDER BY created_at DESC").fetchall()
         return [self._row_to_job(r) for r in rows]
 
     def claim_next_queued_job(self) -> AnalysisJob | None:
-        rows = (
-            self.client.table("analysis_jobs")
-            .select("*")
-            .eq("status", "queued")
-            .order("created_at")
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not rows:
-            return None
-        job = self._row_to_job(rows[0]).model_copy(
-            update={"status": "running", "current_stage": "worker_claimed", "updated_at": utc_now_iso()}
-        )
-        return self.update_job(job)
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM analysis_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+            if not r:
+                return None
+            job = self._row_to_job(r).model_copy(
+                update={"status": "running", "current_stage": "worker_claimed", "updated_at": utc_now_iso()}
+            )
+            return self.update_job(job)
 
     def save_obligations(self, job_id: str, obligations: list[ExtractedObligation]) -> None:
-        self.client.table("obligations").delete().eq("job_id", job_id).execute()
-        if not obligations:
-            return
-        rows = [
-            {
-                "id": o.id or str(uuid.uuid4()),
-                "job_id": job_id,
-                "document_id": o.document_id,
-                "regulation_name": o.regulation_name,
-                "section_number": o.section_number,
-                "page_number": o.page_number,
-                "exact_quotation": o.exact_quotation,
-                "obligation_type": o.obligation_type,
-                "summary": o.summary,
-                "mandatory_right_category": o.mandatory_right_category,
-                "verification_status": o.verification_status,
-                "verification_reason": o.verification_reason,
-            }
-            for o in obligations
-        ]
-        self.client.table("obligations").insert(rows).execute()
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("DELETE FROM obligations WHERE job_id = ?", (job_id,))
+            for ob in obligations:
+                ob_id = ob.id or str(uuid.uuid4())
+                self._conn.execute(
+                    """
+                    INSERT INTO obligations (
+                        id, job_id, document_id, regulation_name, section_number, page_number,
+                        exact_quotation, obligation_type, summary, mandatory_right_category,
+                        verification_status, verification_reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ob_id,
+                        job_id,
+                        ob.document_id,
+                        ob.regulation_name,
+                        ob.section_number,
+                        ob.page_number,
+                        ob.exact_quotation,
+                        ob.obligation_type,
+                        ob.summary,
+                        ob.mandatory_right_category,
+                        ob.verification_status,
+                        ob.verification_reason,
+                        now,
+                    ),
+                )
+            self._conn.commit()
 
     def list_obligations(
         self,
@@ -491,42 +662,62 @@ class SupabaseLexGuardRepository:
         document_id: str | None = None,
         verification_status: str | None = None,
     ) -> list[ExtractedObligation]:
-        query = self.client.table("obligations").select("*").order("created_at", desc=True)
+        clauses: list[str] = []
+        params: list[str] = []
         if job_id:
-            query = query.eq("job_id", job_id)
+            clauses.append("job_id = ?")
+            params.append(job_id)
         if document_id:
-            query = query.eq("document_id", document_id)
+            clauses.append("document_id = ?")
+            params.append(document_id)
         if verification_status:
-            query = query.eq("verification_status", verification_status)
-        rows = query.execute().data or []
-        return [ExtractedObligation.model_validate(r) for r in rows]
+            clauses.append("verification_status = ?")
+            params.append(verification_status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM obligations {where} ORDER BY created_at DESC", tuple(params)
+            ).fetchall()
+        return [
+            ExtractedObligation(
+                id=str(r["id"]),
+                document_id=str(r["document_id"]),
+                regulation_name=str(r["regulation_name"]),
+                section_number=str(r["section_number"]),
+                page_number=int(r["page_number"]),
+                exact_quotation=str(r["exact_quotation"]),
+                obligation_type=str(r["obligation_type"]),
+                summary=str(r["summary"]),
+                mandatory_right_category=r["mandatory_right_category"],
+                verification_status=r["verification_status"],
+                verification_reason=str(r["verification_reason"]),
+            )
+            for r in rows
+        ]
 
     def save_conflicts(self, job_id: str, conflicts: list[ConflictRecord]) -> None:
-        self.client.table("conflicts").delete().eq("job_id", job_id).execute()
-        if not conflicts:
-            return
-        rows = [
-            {
-                "conflict_code": c.conflict_id,
-                "job_id": job_id,
-                "regulation_a": c.regulation_a,
-                "section_a": c.section_a,
-                "quotation_a": c.quotation_a,
-                "regulation_b": c.regulation_b,
-                "section_b": c.section_b,
-                "quotation_b": c.quotation_b,
-                "obligation_a": c.obligation_a,
-                "obligation_b": c.obligation_b,
-                "classification": c.classification,
-                "explanation": c.explanation,
-                "applicability_conditions": c.applicability_conditions,
-                "technical_workaround": c.technical_workaround,
-                "evidence_verification_status": c.evidence_verification_status,
-                "verification_notes": c.verification_notes,
-            }
-            for c in conflicts
-        ]
-        self.client.table("conflicts").insert(rows).execute()
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("DELETE FROM conflicts WHERE job_id = ?", (job_id,))
+            for c in conflicts:
+                self._conn.execute(
+                    """
+                    INSERT INTO conflicts (
+                        id, conflict_code, job_id, payload_json, classification,
+                        evidence_verification_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        c.conflict_id,
+                        job_id,
+                        c.model_dump_json(),
+                        c.classification,
+                        c.evidence_verification_status,
+                        now,
+                    ),
+                )
+            self._conn.commit()
 
     def list_conflicts(
         self,
@@ -535,208 +726,107 @@ class SupabaseLexGuardRepository:
         classification: str | None = None,
         verification_status: str | None = None,
     ) -> list[ConflictRecord]:
-        query = self.client.table("conflicts").select("*").order("created_at", desc=True)
+        clauses: list[str] = []
+        params: list[str] = []
         if job_id:
-            query = query.eq("job_id", job_id)
+            clauses.append("job_id = ?")
+            params.append(job_id)
         if classification:
-            query = query.eq("classification", classification)
+            clauses.append("classification = ?")
+            params.append(classification)
         if verification_status:
-            query = query.eq("evidence_verification_status", verification_status)
-        rows = query.execute().data or []
-        return [
-            ConflictRecord(
-                conflict_id=str(r.get("conflict_code", r["id"])),
-                regulation_a=str(r["regulation_a"]),
-                section_a=str(r["section_a"]),
-                quotation_a=str(r["quotation_a"]),
-                regulation_b=str(r["regulation_b"]),
-                section_b=str(r["section_b"]),
-                quotation_b=str(r["quotation_b"]),
-                obligation_a=str(r["obligation_a"]),
-                obligation_b=str(r["obligation_b"]),
-                classification=r["classification"],
-                explanation=str(r["explanation"]),
-                applicability_conditions=str(r.get("applicability_conditions", "")),
-                technical_workaround=str(r.get("technical_workaround", "")),
-                evidence_verification_status=r["evidence_verification_status"],
-                verification_notes=str(r.get("verification_notes", "")),
-            )
-            for r in rows
-        ]
+            clauses.append("evidence_verification_status = ?")
+            params.append(verification_status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT payload_json FROM conflicts {where} ORDER BY created_at DESC", tuple(params)
+            ).fetchall()
+        return [ConflictRecord.model_validate_json(r["payload_json"]) for r in rows]
 
     def save_blueprint(self, blueprint: ArchitectureBlueprint) -> ArchitectureBlueprint:
-        row = {
-            "id": blueprint.id or str(uuid.uuid4()),
-            "job_id": blueprint.job_id,
-            "version": blueprint.version,
-            "system_summary": blueprint.system_summary,
-            "components_json": [c.model_dump() for c in blueprint.components],
-            "approval_status": blueprint.approval_status,
-            "blocked_reasons_json": blueprint.blocked_reasons,
-            "rights_checks_json": [rc.model_dump() for rc in blueprint.rights_checks],
-            "created_at": blueprint.created_at or utc_now_iso(),
-        }
-        self.client.table("architecture_blueprints").insert(row).execute()
-        return blueprint.model_copy(update={"id": row["id"], "created_at": row["created_at"]})
+        stored = blueprint.model_copy(
+            update={
+                "id": blueprint.id or str(uuid.uuid4()),
+                "created_at": blueprint.created_at or utc_now_iso(),
+            }
+        )
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO architecture_blueprints (id, job_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                (stored.id, stored.job_id, stored.model_dump_json(), stored.created_at),
+            )
+            self._conn.commit()
+        return stored
 
     def get_latest_blueprint(self) -> ArchitectureBlueprint | None:
-        rows = (
-            self.client.table("architecture_blueprints")
-            .select("*")
-            .order("created_at", desc=True)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not rows:
-            return None
-        r = rows[0]
-        return ArchitectureBlueprint(
-            id=str(r["id"]),
-            job_id=str(r["job_id"]),
-            version=int(r.get("version", 1)),
-            system_summary=str(r["system_summary"]),
-            components=r.get("components_json") or [],
-            approval_status=r["approval_status"],
-            blocked_reasons=r.get("blocked_reasons_json") or [],
-            rights_checks=r.get("rights_checks_json") or [],
-            created_at=str(r["created_at"]),
-        )
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT payload_json FROM architecture_blueprints ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        return ArchitectureBlueprint.model_validate_json(r["payload_json"]) if r else None
 
     def save_report(self, report: ComplianceReport) -> ComplianceReport:
-        row = {
-            "id": report.id,
-            "job_id": report.job_id,
-            "version": report.version,
-            "parent_report_id": report.parent_report_id,
-            "is_simulated_amendment": report.is_simulated_amendment,
-            "payload_json": report.model_dump(),
-            "verified_claims_count": report.verified_claims_count,
-            "unverified_claims_count": report.unverified_claims_count,
-            "disclaimer": report.disclaimer,
-            "created_at": report.created_at,
-        }
-        self.client.table("compliance_reports").upsert(row).execute()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO compliance_reports (id, job_id, version, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                (report.id, report.job_id, report.version, report.model_dump_json(), report.created_at),
+            )
+            self._conn.commit()
         return report
 
     def get_report(self, report_id: str) -> ComplianceReport | None:
-        rows = (
-            self.client.table("compliance_reports")
-            .select("payload_json")
-            .eq("id", report_id)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not rows:
-            return None
-        return ComplianceReport.model_validate(rows[0]["payload_json"])
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT payload_json FROM compliance_reports WHERE id = ? LIMIT 1", (report_id,)
+            ).fetchone()
+        return ComplianceReport.model_validate_json(r["payload_json"]) if r else None
 
     def list_reports(self) -> list[ComplianceReport]:
-        rows = (
-            self.client.table("compliance_reports")
-            .select("payload_json")
-            .order("created_at", desc=True)
-            .execute()
-            .data
-            or []
-        )
-        return [ComplianceReport.model_validate(r["payload_json"]) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM compliance_reports ORDER BY created_at DESC"
+            ).fetchall()
+        return [ComplianceReport.model_validate_json(r["payload_json"]) for r in rows]
 
     def save_amendment(self, amendment: AmendmentImpactRecord) -> AmendmentImpactRecord:
-        aid = amendment.id or str(uuid.uuid4())
-        created = amendment.created_at or utc_now_iso()
-        row = {
-            "id": aid,
-            "base_document_id": amendment.base_document_id,
-            "regulation_code": amendment.regulation_code,
-            "section_number": amendment.section_number,
-            "previous_wording": amendment.previous_wording,
-            "new_wording": amendment.new_wording,
-            "is_simulated": amendment.is_simulated,
-            "diff_summary": amendment.diff_summary,
-            "modified_sections_json": amendment.modified_sections,
-            "new_obligations_json": amendment.new_obligations,
-            "removed_obligations_json": amendment.removed_or_modified_obligations,
-            "affected_conflicts_json": amendment.affected_conflicts,
-            "affected_components_json": amendment.affected_architecture_components,
-            "reassessment_job_id": amendment.reassessment_job_id,
-            "report_version": amendment.report_version,
-            "created_at": created,
-        }
-        self.client.table("amendments").insert(row).execute()
-        return amendment.model_copy(update={"id": aid, "created_at": created})
+        stored = amendment.model_copy(
+            update={
+                "id": amendment.id or str(uuid.uuid4()),
+                "created_at": amendment.created_at or utc_now_iso(),
+            }
+        )
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO amendments (id, payload_json, created_at) VALUES (?, ?, ?)",
+                (stored.id, stored.model_dump_json(), stored.created_at),
+            )
+            self._conn.commit()
+        return stored
 
     def list_amendments(self) -> list[AmendmentImpactRecord]:
-        rows = self.client.table("amendments").select("*").order("created_at", desc=True).execute().data or []
-        return [
-            AmendmentImpactRecord(
-                id=str(r["id"]),
-                base_document_id=str(r["base_document_id"]),
-                regulation_code=str(r["regulation_code"]),
-                section_number=str(r["section_number"]),
-                previous_wording=str(r["previous_wording"]),
-                new_wording=str(r["new_wording"]),
-                is_simulated=bool(r.get("is_simulated", True)),
-                diff_summary=str(r["diff_summary"]),
-                modified_sections=r.get("modified_sections_json") or [],
-                new_obligations=r.get("new_obligations_json") or [],
-                removed_or_modified_obligations=r.get("removed_obligations_json") or [],
-                affected_conflicts=r.get("affected_conflicts_json") or [],
-                affected_architecture_components=r.get("affected_components_json") or [],
-                reassessment_job_id=str(r["reassessment_job_id"]) if r.get("reassessment_job_id") else None,
-                report_version=int(r.get("report_version", 2)),
-                created_at=str(r["created_at"]),
-            )
-            for r in rows
-        ]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM amendments ORDER BY created_at DESC"
+            ).fetchall()
+        return [AmendmentImpactRecord.model_validate_json(r["payload_json"]) for r in rows]
 
     def save_agent_logs(self, job_id: str, logs: list[AgentExecutionLog]) -> None:
-        if not logs:
-            return
-        rows = [
-            {
-                "job_id": job_id,
-                "agent_name": l.agent_name,
-                "step_order": l.step_order,
-                "status": l.status,
-                "duration_ms": l.duration_ms,
-                "input_summary": l.input_summary,
-                "output_summary": l.output_summary,
-                "error_detail": l.error_detail,
-            }
-            for l in logs
-        ]
-        self.client.table("agent_execution_logs").insert(rows).execute()
+        with self._lock:
+            for l in logs:
+                self._conn.execute(
+                    "INSERT INTO agent_execution_logs (id, job_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    (str(uuid.uuid4()), job_id, l.model_dump_json(), l.timestamp or utc_now_iso()),
+                )
+            self._conn.commit()
 
     def list_agent_logs(self) -> list[AgentExecutionLog]:
-        rows = (
-            self.client.table("agent_execution_logs")
-            .select("*")
-            .order("created_at", desc=True)
-            .limit(100)
-            .execute()
-            .data
-            or []
-        )
-        return [
-            AgentExecutionLog(
-                agent_name=str(r["agent_name"]),
-                step_order=int(r["step_order"]),
-                status=str(r["status"]),
-                duration_ms=int(r.get("duration_ms", 0)),
-                input_summary=str(r.get("input_summary", "")),
-                output_summary=str(r.get("output_summary", "")),
-                error_detail=r.get("error_detail"),
-                timestamp=str(r.get("created_at", "")),
-            )
-            for r in rows
-        ]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM agent_execution_logs ORDER BY created_at DESC LIMIT 100"
+            ).fetchall()
+        return [AgentExecutionLog.model_validate_json(r["payload_json"]) for r in rows]
 
 
 def build_repository(settings: Settings) -> LexGuardRepository:
-    if settings.supabase_configured:
-        return SupabaseLexGuardRepository(settings)
-    return InMemoryLexGuardRepository()
+    return SQLiteLexGuardRepository(settings.lexguard_db_path)

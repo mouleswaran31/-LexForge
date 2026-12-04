@@ -92,10 +92,10 @@ def create_app(
             "architecture": "custom-python-orchestrator",
             "adkUsed": False,
             "cloudRunRequired": False,
+            "supabaseUsed": False,
             "databaseMode": repo.mode_name(),
             "geminiConfigured": llm.is_configured,
             "geminiModel": cfg.gemini_model,
-            "supabaseConfigured": cfg.supabase_configured,
             "disclaimer": LEGAL_DISCLAIMER,
         }
 

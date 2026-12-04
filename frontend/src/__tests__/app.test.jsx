@@ -27,7 +27,8 @@ describe('LexGuard AI Frontend Application', () => {
       architecture: 'custom-python-orchestrator',
       adkUsed: false,
       cloudRunRequired: false,
-      databaseMode: 'in_memory',
+      supabaseUsed: false,
+      databaseMode: 'sqlite_local',
       geminiConfigured: true,
       geminiModel: 'gemini-3.5-flash-lite',
     });

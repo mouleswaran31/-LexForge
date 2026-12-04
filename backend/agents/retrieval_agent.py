@@ -5,10 +5,10 @@ from backend.schemas.models import RetrievalAgentInput, RetrievalAgentOutput
 
 
 class RetrievalAgent:
-    """Agent 1: Hybrid BM25 + Gemini Embedding + pgvector statutory section retrieval."""
+    """Agent 1: Hybrid BM25 + Gemini Embedding cosine statutory section retrieval."""
 
     name = "Retrieval Agent"
-    role = "Hybrid BM25 & pgvector statutory chunk retrieval"
+    role = "Hybrid BM25 & Gemini embedding vector statutory chunk retrieval"
     input_schema = RetrievalAgentInput
     output_schema = RetrievalAgentOutput
 

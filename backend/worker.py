@@ -1,4 +1,4 @@
-"""External background worker for long-running Supabase-queued LexGuard AI analyses."""
+"""External background worker for long-running SQLite-queued LexGuard AI analyses."""
 
 import time
 

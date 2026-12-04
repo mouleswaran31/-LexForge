@@ -15,11 +15,12 @@ def test_full_api_lifecycle_and_worker_queue(test_settings, memory_repo) -> None
     )
     client = TestClient(app)
 
-    # 1. Health endpoint confirms zero ADK / zero Cloud Run
+    # 1. Health endpoint confirms zero ADK, zero Cloud Run, and zero Supabase
     h = client.get("/health")
     assert h.status_code == 200
     assert h.json()["adkUsed"] is False
     assert h.json()["cloudRunRequired"] is False
+    assert h.json()["supabaseUsed"] is False
 
     # 2. Seed fictional demo corpus & upload custom text regulation
     demo = client.post("/api/documents/demo-seed")

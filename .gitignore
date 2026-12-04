@@ -19,6 +19,7 @@ coverage/
 .env
 .env.local
 .env.*.local
+data/
 *.db
 *.db-wal
 *.db-shm

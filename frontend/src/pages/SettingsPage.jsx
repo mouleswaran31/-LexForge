@@ -7,7 +7,7 @@ export function SettingsPage({ health, onRefresh }) {
         <div>
           <h1 className="text-xl font-bold text-slate-50">System Configuration &amp; Runtime Status</h1>
           <p className="mt-1 text-xs text-slate-400">
-            Inspects backend readiness without exposing API keys or Supabase service-role credentials to the browser.
+            Inspects backend readiness without exposing API keys or server-side configuration secrets to the browser.
           </p>
         </div>
         <button
@@ -39,6 +39,10 @@ export function SettingsPage({ health, onRefresh }) {
             <span className="font-mono text-emerald-300">{String(health?.cloudRunRequired ?? false)}</span>
           </div>
           <div className="flex justify-between border-b border-slate-800 pb-1.5">
+            <span className="text-slate-400">Supabase Required</span>
+            <span className="font-mono text-emerald-300">{String(health?.supabaseUsed ?? false)}</span>
+          </div>
+          <div className="flex justify-between border-b border-slate-800 pb-1.5">
             <span className="text-slate-400">Gemini Model</span>
             <span className="font-mono text-amber-300">{health?.geminiModel || 'unset'}</span>
           </div>
@@ -54,10 +58,10 @@ export function SettingsPage({ health, onRefresh }) {
             <span>Secret &amp; Deployment Posture</span>
           </div>
           <p className="leading-relaxed text-slate-300">
-            `GOOGLE_API_KEY`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` reside exclusively in Python backend environment variables (Vercel Serverless Functions or local `.env`).
+            `GOOGLE_API_KEY` resides exclusively in server-side Python environment variables (Vercel Serverless Functions or local `.env`), never in browser bundles.
           </p>
           <p className="leading-relaxed text-slate-300">
-            For heavy multi-document runs exceeding Vercel Python execution limits, queue jobs with `async_mode=true` and run `python -m backend.worker` against Supabase.
+            Persistence uses built-in Python SQLite + JSON cosine vector search (`sqlite_local` locally, or `sqlite_ephemeral_tmp` on Vercel serverless `/tmp`).
           </p>
         </section>
       </div>
