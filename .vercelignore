@@ -1,0 +1,14 @@
+node_modules
+frontend/node_modules
+.venv
+.env
+.env.local
+coverage
+.coverage
+.pytest_cache
+__pycache__
+data
+*.db
+*.db-wal
+*.db-shm
+tests
