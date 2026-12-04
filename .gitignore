@@ -1,0 +1,25 @@
+# Dependencies & Virtual Environments
+.venv/
+venv/
+node_modules/
+frontend/node_modules/
+
+# Build & Cache Artifacts
+dist/
+frontend/dist/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+coverage/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
